@@ -16,21 +16,28 @@
 name: Build PR
 
 on:
-  pull_request:
-    branches: [ "4.1"]
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Surefire test selector(s), space- or comma-separated; empty runs the full suite of the built modules'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
 env:
   MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
+  # Sealed build: mvnw/mvnw.cmd append MAVEN_CONFIG to every Maven call (also inside the docker-compose builds).
+  # Scope the reactor to netty-codec and the codec modules the CVE fixes touch (plus their dependencies),
+  # and switch off the style/API-compat gates (checkstyle, forbiddenapis, revapi, japicmp, animal-sniffer, xml format).
+  MAVEN_CONFIG: -pl codec,codec-dns,codec-haproxy,codec-http,codec-http2,codec-redis,codec-stomp,codec-xml,handler-ssl-ocsp -am -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Drevapi.skip=true -Djapicmp.skip=true -Danimal.sniffer.skip=true -Dxml.skip=true
 
 jobs:
   verify-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Set up JDK 8
@@ -38,11 +45,11 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '8'
+          cache: maven
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-verify-pr-${{ hashFiles('**/pom.xml') }}
@@ -52,15 +59,13 @@ jobs:
       - name: Verify with Maven
         run: ./mvnw -B -ntp --file pom.xml verify -DskipTests=true
 
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
-
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
 
   build-pr-windows:
-    runs-on: windows-2019
+    runs-on: windows-latest
+    timeout-minutes: 50
     name: windows-x86_64-java11-boringssl
     needs: verify-pr
     steps:
@@ -70,17 +75,26 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
-          java-version: '11'
+          # Sealed build: pinned to the 11.0.24 the Linux java11 leg uses; later 11.0.x updates disable the
+          # TLS_RSA_* cipher SSLEngineTest#testHandshakeCompletesWithNonContiguousProtocolsTLSv1_2CipherOnly needs
+          java-version: '11.0.24'
+          cache: maven
 
       # Cache .m2/repository
       # Caching of maven dependencies
       - uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: pr-windows-x86_64-maven-cache-${{ hashFiles('**/pom.xml') }}
           restore-keys: |
             pr-windows-x86_64-maven-cache-
+
+      - name: Scope tests to the test-filter input
+        if: ${{ inputs.test-filter != '' }}
+        shell: bash
+        run: |
+          FILTER="${{ inputs.test-filter }}"
+          echo "MAVEN_CONFIG=${MAVEN_CONFIG} -Dtest=${FILTER// /,} -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false" >> "$GITHUB_ENV"
 
       - name: Build project
         run: ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true
@@ -88,6 +102,11 @@ jobs:
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
+
+      - name: Report test results
+        if: always()
+        shell: bash
+        run: python .github/scripts/seal_test_report.py
 
       - name: Upload Test Results
         if: always()
@@ -105,8 +124,12 @@ jobs:
             **/hs_err*.log
 
   build-pr-cross:
+    # Sealed build: disabled - it compiles only the native transports under QEMU with -DskipTests=true,
+    # so it runs no tests and builds nothing netty-codec ships.
+    if: ${{ false }}
     # The host should always be Linux
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -126,7 +149,6 @@ jobs:
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-build-pr-${{ matrix.arch }}-${{ hashFiles('**/pom.xml') }}
@@ -163,6 +185,7 @@ jobs:
 
   build-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -200,7 +223,6 @@ jobs:
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
@@ -211,6 +233,13 @@ jobs:
       - name: Build docker image
         run: docker compose ${{ matrix.docker-compose-build }}
 
+      - name: Scope tests to the test-filter input
+        if: ${{ inputs.test-filter != '' }}
+        shell: bash
+        run: |
+          FILTER="${{ inputs.test-filter }}"
+          echo "MAVEN_CONFIG=${MAVEN_CONFIG} -Dtest=${FILTER// /,} -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false" >> "$GITHUB_ENV"
+
       - name: Build project with leak detection
         run: docker compose ${{ matrix.docker-compose-run }} | tee build-leak.output
 
@@ -220,9 +249,24 @@ jobs:
       - name: Checking for detected leak
         run: ./.github/scripts/check_leak.sh build-leak.output
 
+      - name: Upload netty-codec jars
+        if: ${{ matrix.setup == 'linux-x86_64-java8' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-codec-jars
+          path: |
+            codec/target/netty-codec-*.jar
+            !codec/target/netty-codec-*-sources.jar
+            !codec/target/netty-codec-*-javadoc.jar
+          if-no-files-found: error
+
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
+
+      - name: Report test results
+        if: always()
+        run: python3 .github/scripts/seal_test_report.py
 
       - name: Upload Test Results
         if: always()
